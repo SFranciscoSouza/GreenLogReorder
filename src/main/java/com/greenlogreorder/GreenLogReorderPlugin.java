@@ -9,6 +9,8 @@ import javax.inject.Inject;
 import lombok.extern.slf4j.Slf4j;
 import net.runelite.api.Client;
 import net.runelite.api.GameState;
+import net.runelite.api.MenuAction;
+import net.runelite.api.events.MenuOptionClicked;
 import net.runelite.api.events.ScriptPostFired;
 import net.runelite.api.widgets.Widget;
 import net.runelite.client.callback.ClientThread;
@@ -17,6 +19,7 @@ import net.runelite.client.eventbus.Subscribe;
 import net.runelite.client.events.ConfigChanged;
 import net.runelite.client.plugins.Plugin;
 import net.runelite.client.plugins.PluginDescriptor;
+import net.runelite.client.util.Text;
 
 /**
  * Reorders the in-game Collection Log so the things you still need float to the top, while every
@@ -33,27 +36,24 @@ import net.runelite.client.plugins.PluginDescriptor;
  * name is drawn in the game's "completed" green ({@link #COMPLETED_PAGE_COLOR}). We read that
  * visual state directly, so no collection-log syncing is needed.
  *
- * <h3>How it's done</h3>
- * The collection log re-runs its draw script ({@value #COLLECTION_LOG_DRAW_LIST_SCRIPT}) on every
- * open / page switch / tab switch / scroll, rebuilding and repositioning the children, so we
- * re-apply on every fire. Each pass collects the cells the rows currently occupy (their
- * {@code originalX/originalY}) and drops the rows back into those same cells in the desired order.
- * Because we only permute rows among their own cells, the content extent — and therefore the
- * container's scroll height and scrollbar — is unchanged, so no scroll manipulation is needed.
- * Restoring is the same operation with the rows left in their natural (creation-order) sequence;
- * {@code getDynamicChildren()} preserves creation order regardless of position.
+ * <h3>Two different techniques, because the two halves work differently</h3>
+ * <b>Items</b> are plain icons with no navigation, so we physically reorder them: each pass drops
+ * the icons back into the cells they already occupy ({@code setOriginalX/Y} + {@code revalidate}),
+ * in the desired order. Extent is preserved, so scroll geometry is untouched.
  *
- * <p>Two important constraints learned the hard way:
- * <ul>
- *   <li>We apply <b>synchronously</b> inside the {@link ScriptPostFired} handler (which already
- *       runs on the client thread). Deferring via {@code clientThread.invokeLater} renders one
- *       frame in the default order before our change lands a tick later — the flicker.</li>
- *   <li>We use only native widget ops ({@code setOriginalX/Y} + {@link Widget#revalidate()}). We do
- *       NOT call {@code client.runScript(...)} here — running a cs2 script from inside a script
- *       event throws "scripts are not reentrant".</li>
- *   <li>An <b>idempotency short-circuit</b> means once rows are in the wanted order we do nothing,
- *       so repeated draws (e.g. while scrolling) can't cause churn.</li>
- * </ul>
+ * <p><b>Categories</b> can't be reordered that way. The clickable hit-target is a separate
+ * rectangle layer (e.g. {@code BOSS_BACKGROUND} 621:11), and a click routes by the clicked entry's
+ * <i>child index</i> (= the page's original order), not by the label or screen position. Moving the
+ * label layer (621:12) would desync the labels from where clicks route. So instead we
+ * <b>relabel in place</b>: each slot's text+color is overwritten to display the page we want shown
+ * there, and the click is <b>remapped</b> in {@link #onMenuOptionClicked} so it opens the page the
+ * label represents.
+ *
+ * <p>The draw script ({@value #COLLECTION_LOG_DRAW_LIST_SCRIPT}) rebuilds the children to their
+ * natural order on every open / page switch / tab switch / scroll, so we re-apply on every fire,
+ * <b>synchronously</b> in the {@link ScriptPostFired} handler (which already runs on the client
+ * thread). We do NOT call {@code client.runScript(...)} here — running a cs2 script from inside a
+ * script event throws "scripts are not reentrant".
  */
 @Slf4j
 @PluginDescriptor(
@@ -73,10 +73,9 @@ public class GreenLogReorderPlugin extends Plugin
 	// Right-side item panel: the scrollable content container holding the item icons.
 	private static final int ITEMS_CONTENTS_CHILD = 37;  // InterfaceID.Collection.ITEMS_CONTENTS
 
-	// Left category list — the scrollable text layer per tab. Names per gameval
-	// InterfaceID.Collection.*_TEXT. (Note: 621:32 / 621:34 are *_BACKGROUND layers, NOT the
-	// text lists — do not use those.)
-	private static final int[] CATEGORY_LIST_CHILDREN = {
+	// Left category list — the scrollable *text label* layer per tab (one is visible at a time).
+	// Names per gameval InterfaceID.Collection.*_TEXT. (621:32 / 621:34 are *_BACKGROUND layers.)
+	private static final int[] CATEGORY_TEXT_CHILDREN = {
 		12, // BOSS_TEXT
 		16, // RAID_TEXT
 		33, // CLUE_TEXT
@@ -87,12 +86,12 @@ public class GreenLogReorderPlugin extends Plugin
 	// The game's "page fully completed" green used on category names (0x0DC10D).
 	private static final int COMPLETED_PAGE_COLOR = 901389;
 
+	// The left-click op on a category entry (cc_setop(1, "Check")).
+	private static final String CATEGORY_OP = "Check";
+
 	// Item rows have an item id; un-obtained items are faded (opacity != 0), obtained ones opaque (0).
 	private static final Predicate<Widget> ITEM_ROW = w -> w.getItemId() > 0;
 	private static final Predicate<Widget> ITEM_PENDING = w -> w.getOpacity() != 0;
-	// Category rows are single text widgets; a completed page is drawn in the completed green.
-	private static final Predicate<Widget> PAGE_ROW = w -> w.getText() != null && !w.getText().isEmpty();
-	private static final Predicate<Widget> PAGE_PENDING = w -> w.getTextColor() != COMPLETED_PAGE_COLOR;
 
 	private static final Comparator<Widget> BY_POSITION =
 		Comparator.comparingInt(Widget::getOriginalY).thenComparingInt(Widget::getOriginalX);
@@ -106,6 +105,13 @@ public class GreenLogReorderPlugin extends Plugin
 	@Inject
 	private GreenLogReorderConfig config;
 
+	// State for the currently-relabeled category list (active tab), recomputed on each draw.
+	// pagePerm[slot] = the original page index displayed at that slot (used to remap clicks).
+	private volatile int[] pagePerm;
+	private String[] pageNaturalText;   // child i -> the page name the game drew there
+	private int[] pageNaturalColor;     // child i -> the text color the game drew there
+	private int pageListChild = -1;     // which CATEGORY_TEXT_CHILDREN layer we relabeled
+
 	@Provides
 	GreenLogReorderConfig provideConfig(ConfigManager configManager)
 	{
@@ -115,7 +121,6 @@ public class GreenLogReorderPlugin extends Plugin
 	@Override
 	protected void startUp()
 	{
-		// If the log is already open, fix the current view on the next client cycle.
 		clientThread.invokeLater(() ->
 		{
 			applyReorder();
@@ -126,7 +131,6 @@ public class GreenLogReorderPlugin extends Plugin
 	@Override
 	protected void shutDown()
 	{
-		// Put the currently-open page back the way the game drew it.
 		clientThread.invokeLater(() ->
 		{
 			restoreNaturalOrder();
@@ -139,8 +143,8 @@ public class GreenLogReorderPlugin extends Plugin
 	{
 		if (event.getScriptId() == COLLECTION_LOG_DRAW_LIST_SCRIPT)
 		{
-			// Apply synchronously: this event already runs on the client thread, and applying now
-			// (before the frame is drawn) is what avoids the default-order flash.
+			// Apply synchronously (already on the client thread) so the reordered view is what gets
+			// drawn this frame — deferring would flash the default order for one tick.
 			applyReorder();
 		}
 	}
@@ -152,14 +156,50 @@ public class GreenLogReorderPlugin extends Plugin
 		{
 			return;
 		}
-		// Reset to the game's natural layout, then re-apply whatever is still enabled, so toggling
-		// an option off restores it immediately even without a redraw.
 		clientThread.invokeLater(() ->
 		{
 			restoreNaturalOrder();
 			applyReorder();
 			return true;
 		});
+	}
+
+	/**
+	 * Remaps a click on a (visually relabeled) category entry to the page its label represents.
+	 * The click routes by child index ({@code param0}); we rewrite it to the original index of the
+	 * page currently shown at that slot, then let the normal action proceed.
+	 */
+	@Subscribe
+	public void onMenuOptionClicked(MenuOptionClicked event)
+	{
+		int[] perm = pagePerm;
+		if (perm == null)
+		{
+			return;
+		}
+		MenuAction action = event.getMenuAction();
+		if (action != MenuAction.CC_OP && action != MenuAction.CC_OP_LOW_PRIORITY)
+		{
+			return;
+		}
+		if ((event.getParam1() >>> 16) != COLLECTION_LOG_GROUP)
+		{
+			return;
+		}
+		if (!CATEGORY_OP.equalsIgnoreCase(Text.removeTags(event.getMenuOption())))
+		{
+			return;
+		}
+		int slot = event.getParam0();
+		if (slot < 0 || slot >= perm.length)
+		{
+			return;
+		}
+		int target = perm[slot];
+		if (target != slot)
+		{
+			event.getMenuEntry().setParam0(target);
+		}
 	}
 
 	private void applyReorder()
@@ -174,10 +214,11 @@ public class GreenLogReorderPlugin extends Plugin
 		}
 		if (config.reorderPages())
 		{
-			for (int listChild : CATEGORY_LIST_CHILDREN)
-			{
-				layout(listChild, PAGE_ROW, PAGE_PENDING, false);
-			}
+			reorderPages();
+		}
+		else
+		{
+			clearPageState();
 		}
 	}
 
@@ -188,20 +229,136 @@ public class GreenLogReorderPlugin extends Plugin
 			return;
 		}
 		layout(ITEMS_CONTENTS_CHILD, ITEM_ROW, ITEM_PENDING, true);
-		for (int listChild : CATEGORY_LIST_CHILDREN)
-		{
-			layout(listChild, PAGE_ROW, PAGE_PENDING, true);
-		}
+		restorePages();
 	}
 
+	// --- Categories: relabel the active tab's list in place (pending pages first). ---
+
+	private void reorderPages()
+	{
+		int child = activeCategoryListChild();
+		if (child < 0)
+		{
+			clearPageState();
+			return;
+		}
+		Widget list = client.getWidget(COLLECTION_LOG_GROUP, child);
+		Widget[] rows = list == null ? null : list.getDynamicChildren();
+		if (rows == null || rows.length < 2)
+		{
+			clearPageState();
+			return;
+		}
+
+		// The game has just (re)built the list in its natural order: child i = page i.
+		int n = rows.length;
+		String[] names = new String[n];
+		int[] colors = new int[n];
+		boolean[] done = new boolean[n];
+		for (int i = 0; i < n; i++)
+		{
+			Widget w = rows[i];
+			if (w == null)
+			{
+				continue;
+			}
+			names[i] = w.getText();
+			colors[i] = w.getTextColor();
+			done[i] = colors[i] == COMPLETED_PAGE_COLOR;
+		}
+
+		// Desired display order: pending pages first, completed (green) last, each group stable.
+		int[] perm = new int[n];
+		int p = 0;
+		for (int i = 0; i < n; i++)
+		{
+			if (!done[i])
+			{
+				perm[p++] = i;
+			}
+		}
+		for (int i = 0; i < n; i++)
+		{
+			if (done[i])
+			{
+				perm[p++] = i;
+			}
+		}
+
+		// Relabel each slot in place to show the page that belongs there (text + colour).
+		for (int slot = 0; slot < n; slot++)
+		{
+			Widget w = rows[slot];
+			int src = perm[slot];
+			if (w == null || names[src] == null)
+			{
+				continue;
+			}
+			w.setText(names[src]);
+			w.setTextColor(colors[src]);
+		}
+
+		pageNaturalText = names;
+		pageNaturalColor = colors;
+		pageListChild = child;
+		pagePerm = perm; // published last; read by onMenuOptionClicked
+	}
+
+	private void restorePages()
+	{
+		if (pageListChild >= 0 && pageNaturalText != null)
+		{
+			Widget list = client.getWidget(COLLECTION_LOG_GROUP, pageListChild);
+			Widget[] rows = list == null ? null : list.getDynamicChildren();
+			if (rows != null)
+			{
+				int n = Math.min(rows.length, pageNaturalText.length);
+				for (int i = 0; i < n; i++)
+				{
+					if (rows[i] != null && pageNaturalText[i] != null)
+					{
+						rows[i].setText(pageNaturalText[i]);
+						rows[i].setTextColor(pageNaturalColor[i]);
+					}
+				}
+			}
+		}
+		clearPageState();
+	}
+
+	private void clearPageState()
+	{
+		pagePerm = null;
+		pageNaturalText = null;
+		pageNaturalColor = null;
+		pageListChild = -1;
+	}
+
+	/** The visible tab's category text layer, or -1 if the log isn't on a category tab. */
+	private int activeCategoryListChild()
+	{
+		for (int child : CATEGORY_TEXT_CHILDREN)
+		{
+			Widget w = client.getWidget(COLLECTION_LOG_GROUP, child);
+			if (w == null || w.isHidden())
+			{
+				continue;
+			}
+			Widget[] rows = w.getDynamicChildren();
+			if (rows != null && rows.length >= 2)
+			{
+				return child;
+			}
+		}
+		return -1;
+	}
+
+	// --- Items: physically reorder the icon grid by permuting them among their own cells. ---
+
 	/**
-	 * Reorders (or restores) the rows of one scrollable collection-log container by permuting them
-	 * among the cells they already occupy. Extent is preserved, so scroll geometry is untouched.
-	 *
-	 * @param containerChild the scrollable content container's child id within group 621
-	 * @param isRow          which dynamic children are real rows (vs. decorative children)
-	 * @param isPending      a row that should sort to the top (un-obtained item / uncompleted page)
-	 * @param restore        true = put rows back in natural (creation) order; false = pending first
+	 * Reorders (or restores) the rows of one scrollable container by permuting them among the cells
+	 * they already occupy. Extent is preserved, so scroll geometry is untouched. Used for the item
+	 * grid (icons have no navigation click, so moving them is safe).
 	 */
 	private void layout(int containerChild, Predicate<Widget> isRow, Predicate<Widget> isPending, boolean restore)
 	{
@@ -216,8 +373,6 @@ public class GreenLogReorderPlugin extends Plugin
 			return;
 		}
 
-		// Rows in creation (natural) order, and the cells they currently occupy (sorted top-left to
-		// bottom-right). We only ever permute rows among these same cells.
 		List<Widget> natural = new ArrayList<>();
 		for (Widget w : children)
 		{
@@ -262,8 +417,6 @@ public class GreenLogReorderPlugin extends Plugin
 			}
 		}
 
-		// Already in the order we want (compared against the on-screen order) — do nothing, so
-		// repeated draws (e.g. while scrolling) can't cause flicker.
 		if (desired.equals(current))
 		{
 			return;
