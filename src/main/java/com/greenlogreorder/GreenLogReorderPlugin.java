@@ -9,7 +9,6 @@ import javax.inject.Inject;
 import lombok.extern.slf4j.Slf4j;
 import net.runelite.api.Client;
 import net.runelite.api.GameState;
-import net.runelite.api.ScriptID;
 import net.runelite.api.events.ScriptPostFired;
 import net.runelite.api.widgets.Widget;
 import net.runelite.client.callback.ClientThread;
@@ -34,30 +33,27 @@ import net.runelite.client.plugins.PluginDescriptor;
  * name is drawn in the game's "completed" green ({@link #COMPLETED_PAGE_COLOR}). We read that
  * visual state directly, so no collection-log syncing is needed.
  *
- * <h3>Why it's done the way it is</h3>
+ * <h3>How it's done</h3>
  * The collection log re-runs its draw script ({@value #COLLECTION_LOG_DRAW_LIST_SCRIPT}) on every
- * open / page switch / tab switch / scroll, rebuilding and repositioning the children. So we
- * re-apply on every fire — but:
- * <ul>
- *   <li><b>Synchronously</b> inside the {@link ScriptPostFired} handler (which already runs on the
- *       client thread). Deferring via {@code clientThread.invokeLater} would render one frame in
- *       the default order before our change lands a tick later — the flicker.</li>
- *   <li>With an <b>idempotency short-circuit</b>: if the rows are already in the wanted order we do
- *       nothing, so steady-state frames (and our own scroll updates) can't cause churn.</li>
- *   <li>With a <b>re-entrancy guard</b> in case a scroll update re-fires the draw script.</li>
- *   <li>Handling <b>scroll height explicitly</b>: each scrollable container stores its own
- *       {@code scrollHeight}; {@link Widget#revalidateScroll()} only re-lays-out using the stored
- *       value, it does not recompute it. After moving rows we {@link Widget#setScrollHeight(int)}
- *       to the real content bottom, {@code revalidateScroll()}, then run
- *       {@link ScriptID#UPDATE_SCROLLBAR} so the scrollbar handle matches — otherwise rows below
- *       the fold become unreachable and/or empty scroll space is left after the last row.</li>
- * </ul>
+ * open / page switch / tab switch / scroll, rebuilding and repositioning the children, so we
+ * re-apply on every fire. Each pass collects the cells the rows currently occupy (their
+ * {@code originalX/originalY}) and drops the rows back into those same cells in the desired order.
+ * Because we only permute rows among their own cells, the content extent — and therefore the
+ * container's scroll height and scrollbar — is unchanged, so no scroll manipulation is needed.
+ * Restoring is the same operation with the rows left in their natural (creation-order) sequence;
+ * {@code getDynamicChildren()} preserves creation order regardless of position.
  *
- * <p><b>Reorder without measuring the grid:</b> each pass collects the cells the rows currently
- * occupy (their {@code originalX/originalY}), then drops the rows back into those same cells in the
- * desired order. Because we only permute rows among their own cells, the layout's extent is
- * unchanged. Restoring is the same operation with the rows left in their natural (creation-order)
- * sequence — {@code getDynamicChildren()} preserves creation order regardless of position.
+ * <p>Two important constraints learned the hard way:
+ * <ul>
+ *   <li>We apply <b>synchronously</b> inside the {@link ScriptPostFired} handler (which already
+ *       runs on the client thread). Deferring via {@code clientThread.invokeLater} renders one
+ *       frame in the default order before our change lands a tick later — the flicker.</li>
+ *   <li>We use only native widget ops ({@code setOriginalX/Y} + {@link Widget#revalidate()}). We do
+ *       NOT call {@code client.runScript(...)} here — running a cs2 script from inside a script
+ *       event throws "scripts are not reentrant".</li>
+ *   <li>An <b>idempotency short-circuit</b> means once rows are in the wanted order we do nothing,
+ *       so repeated draws (e.g. while scrolling) can't cause churn.</li>
+ * </ul>
  */
 @Slf4j
 @PluginDescriptor(
@@ -74,19 +70,18 @@ public class GreenLogReorderPlugin extends Plugin
 	// Collection log interface group (InterfaceID.COLLECTION).
 	private static final int COLLECTION_LOG_GROUP = 621;
 
-	// Right-side item panel: scrollable content container + its scrollbar sibling.
+	// Right-side item panel: the scrollable content container holding the item icons.
 	private static final int ITEMS_CONTENTS_CHILD = 37;  // InterfaceID.Collection.ITEMS_CONTENTS
-	private static final int ITEMS_SCROLLBAR_CHILD = 38;  // InterfaceID.Collection.ITEMS_SCROLLBAR
 
-	// Left category list — one scrollable text layer + its own scrollbar per tab, as
-	// {textListChild, scrollbarChild}. Names per gameval InterfaceID.Collection.*_TEXT/*_SCROLLBAR.
-	// (Note: 621:32 / 621:34 are *_BACKGROUND layers, NOT the text lists — do not use those.)
-	private static final int[][] CATEGORY_LISTS = {
-		{12, 13}, // BOSS_TEXT / BOSS_SCROLLBAR
-		{16, 23}, // RAID_TEXT / RAID_SCROLLBAR
-		{33, 25}, // CLUE_TEXT / CLUE_SCROLLBAR
-		{36, 28}, // MINIGAME_TEXT / MINIGAME_SCROLLBAR
-		{35, 30}, // OTHER_TEXT / OTHER_SCROLLBAR
+	// Left category list — the scrollable text layer per tab. Names per gameval
+	// InterfaceID.Collection.*_TEXT. (Note: 621:32 / 621:34 are *_BACKGROUND layers, NOT the
+	// text lists — do not use those.)
+	private static final int[] CATEGORY_LIST_CHILDREN = {
+		12, // BOSS_TEXT
+		16, // RAID_TEXT
+		33, // CLUE_TEXT
+		36, // MINIGAME_TEXT
+		35, // OTHER_TEXT
 	};
 
 	// The game's "page fully completed" green used on category names (0x0DC10D).
@@ -110,9 +105,6 @@ public class GreenLogReorderPlugin extends Plugin
 
 	@Inject
 	private GreenLogReorderConfig config;
-
-	// Guards against a scroll update re-entering us within the same apply pass.
-	private boolean applying;
 
 	@Provides
 	GreenLogReorderConfig provideConfig(ConfigManager configManager)
@@ -172,64 +164,46 @@ public class GreenLogReorderPlugin extends Plugin
 
 	private void applyReorder()
 	{
-		if (applying || client.getGameState() != GameState.LOGGED_IN)
+		if (client.getGameState() != GameState.LOGGED_IN)
 		{
 			return;
 		}
-		applying = true;
-		try
+		if (config.reorderItems())
 		{
-			if (config.reorderItems())
-			{
-				layout(ITEMS_CONTENTS_CHILD, ITEMS_SCROLLBAR_CHILD, ITEM_ROW, ITEM_PENDING, false);
-			}
-			if (config.reorderPages())
-			{
-				for (int[] list : CATEGORY_LISTS)
-				{
-					layout(list[0], list[1], PAGE_ROW, PAGE_PENDING, false);
-				}
-			}
+			layout(ITEMS_CONTENTS_CHILD, ITEM_ROW, ITEM_PENDING, false);
 		}
-		finally
+		if (config.reorderPages())
 		{
-			applying = false;
+			for (int listChild : CATEGORY_LIST_CHILDREN)
+			{
+				layout(listChild, PAGE_ROW, PAGE_PENDING, false);
+			}
 		}
 	}
 
 	private void restoreNaturalOrder()
 	{
-		if (applying || client.getGameState() != GameState.LOGGED_IN)
+		if (client.getGameState() != GameState.LOGGED_IN)
 		{
 			return;
 		}
-		applying = true;
-		try
+		layout(ITEMS_CONTENTS_CHILD, ITEM_ROW, ITEM_PENDING, true);
+		for (int listChild : CATEGORY_LIST_CHILDREN)
 		{
-			layout(ITEMS_CONTENTS_CHILD, ITEMS_SCROLLBAR_CHILD, ITEM_ROW, ITEM_PENDING, true);
-			for (int[] list : CATEGORY_LISTS)
-			{
-				layout(list[0], list[1], PAGE_ROW, PAGE_PENDING, true);
-			}
-		}
-		finally
-		{
-			applying = false;
+			layout(listChild, PAGE_ROW, PAGE_PENDING, true);
 		}
 	}
 
 	/**
-	 * Reorders (or restores) the rows of one scrollable collection-log container and fixes its
-	 * scroll geometry.
+	 * Reorders (or restores) the rows of one scrollable collection-log container by permuting them
+	 * among the cells they already occupy. Extent is preserved, so scroll geometry is untouched.
 	 *
 	 * @param containerChild the scrollable content container's child id within group 621
-	 * @param scrollbarChild the container's scrollbar sibling child id within group 621
 	 * @param isRow          which dynamic children are real rows (vs. decorative children)
 	 * @param isPending      a row that should sort to the top (un-obtained item / uncompleted page)
 	 * @param restore        true = put rows back in natural (creation) order; false = pending first
 	 */
-	private void layout(int containerChild, int scrollbarChild, Predicate<Widget> isRow,
-		Predicate<Widget> isPending, boolean restore)
+	private void layout(int containerChild, Predicate<Widget> isRow, Predicate<Widget> isPending, boolean restore)
 	{
 		Widget container = client.getWidget(COLLECTION_LOG_GROUP, containerChild);
 		if (container == null || container.isHidden())
@@ -242,8 +216,8 @@ public class GreenLogReorderPlugin extends Plugin
 			return;
 		}
 
-		// Rows in creation (natural) order, and the cells they currently occupy (sorted top-left
-		// to bottom-right). We only ever permute rows among these same cells.
+		// Rows in creation (natural) order, and the cells they currently occupy (sorted top-left to
+		// bottom-right). We only ever permute rows among these same cells.
 		List<Widget> natural = new ArrayList<>();
 		for (Widget w : children)
 		{
@@ -289,13 +263,12 @@ public class GreenLogReorderPlugin extends Plugin
 		}
 
 		// Already in the order we want (compared against the on-screen order) — do nothing, so
-		// repeated draws and our own scroll updates can't cause flicker.
+		// repeated draws (e.g. while scrolling) can't cause flicker.
 		if (desired.equals(current))
 		{
 			return;
 		}
 
-		int contentBottom = 0;
 		int n = Math.min(desired.size(), slots.size());
 		for (int i = 0; i < n; i++)
 		{
@@ -304,19 +277,6 @@ public class GreenLogReorderPlugin extends Plugin
 			w.setOriginalX(slot[0]);
 			w.setOriginalY(slot[1]);
 			w.revalidate();
-			contentBottom = Math.max(contentBottom, slot[1] + w.getHeight());
-		}
-
-		// Fix scroll: revalidateScroll() reuses the stored scrollHeight, so set it ourselves first,
-		// then resize/clamp the scrollbar handle via the game's own script.
-		container.setScrollHeight(contentBottom);
-		container.revalidateScroll();
-		Widget scrollbar = client.getWidget(COLLECTION_LOG_GROUP, scrollbarChild);
-		if (scrollbar != null)
-		{
-			int maxScroll = Math.max(0, contentBottom - container.getHeight());
-			int scrollY = Math.max(0, Math.min(container.getScrollY(), maxScroll));
-			client.runScript(ScriptID.UPDATE_SCROLLBAR, scrollbar.getId(), container.getId(), scrollY);
 		}
 	}
 }
