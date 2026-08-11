@@ -4,7 +4,7 @@ import com.google.inject.Provides;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Comparator;
-import java.util.EnumSet;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
 import java.util.function.Predicate;
@@ -143,14 +143,12 @@ public class GreenLogReorderPlugin extends Plugin
 	private static final int CA_CELL_PITCH_X = 150;
 	private static final int CA_CELL_PITCH_Y = 93;
 
-	// The per-list booleans this plugin used before the single multi-select, paired with the surface
-	// each one turned on. Read once at start-up to carry an existing setup over (see migrateLegacyToggles).
-	private static final String[] LEGACY_TOGGLE_KEYS = {"reorderItems", "reorderPages", "reorderCombatAchievements"};
-	private static final GreenLogReorderConfig.Surface[] LEGACY_TOGGLE_SURFACES = {
-		GreenLogReorderConfig.Surface.ITEMS,
-		GreenLogReorderConfig.Surface.CATEGORIES,
-		GreenLogReorderConfig.Surface.CA_BOSSES,
-	};
+	// v1.1.0 briefly replaced the per-list checkboxes with one multi-select stored under this key, as
+	// a JSON array of enum names. Read once at start-up to put the checkboxes back the way that
+	// version left them (see migrateSurfacesToToggles).
+	private static final String SURFACES_KEY = "surfaces";
+	private static final String[] SURFACE_NAMES = {"ITEMS", "CATEGORIES", "CA_BOSSES"};
+	private static final String[] TOGGLE_KEYS = {"reorderItems", "reorderPages", "reorderCombatAchievements"};
 
 	private static final Comparator<Widget> BY_POSITION =
 		Comparator.comparingInt(Widget::getOriginalY).thenComparingInt(Widget::getOriginalX);
@@ -183,7 +181,7 @@ public class GreenLogReorderPlugin extends Plugin
 	@Override
 	protected void startUp()
 	{
-		migrateLegacyToggles();
+		migrateSurfacesToToggles();
 		clientThread.invokeLater(() ->
 		{
 			applyReorder();
@@ -192,44 +190,38 @@ public class GreenLogReorderPlugin extends Plugin
 	}
 
 	/**
-	 * Carries a pre-multi-select setup over to {@code surfaces}, so anyone who had switched one of
-	 * the old per-list booleans off doesn't silently get it switched back on.
+	 * Sets the per-list checkboxes from whichever lists were selected in the multi-select that
+	 * v1.1.0 shipped, so a list someone had deselected there doesn't silently come back on.
 	 *
-	 * <p>Triggered by the presence of the legacy keys rather than the absence of the new one:
+	 * <p>Only v1.1.0 wrote {@code surfaces}, and it deleted the checkbox keys when it did, so its
+	 * value is the only remaining record of that choice. Anyone who never ran v1.1.0 has no
+	 * {@code surfaces} entry and still has their original checkbox values, which need no migration.
+	 *
+	 * <p>Triggered by the presence of {@code surfaces} rather than the absence of the checkbox keys:
 	 * RuneLite writes a config item's default into the store as soon as the plugin's config is
-	 * registered, which happens before {@code startUp}, so by now {@code surfaces} is always set.
-	 * The legacy keys are removed once read, which makes this run exactly once.
+	 * registered, which happens before {@code startUp}, so the checkboxes are always set by now.
+	 * {@code surfaces} is removed once read, and nothing declares it any more, so this runs once.
+	 *
+	 * <p>The stored value is parsed as bare enum names rather than deserialised, so the enum itself
+	 * doesn't have to be kept around just to read one obsolete key.
 	 */
-	private void migrateLegacyToggles()
+	private void migrateSurfacesToToggles()
 	{
-		Set<GreenLogReorderConfig.Surface> migrated = EnumSet.noneOf(GreenLogReorderConfig.Surface.class);
-		boolean legacy = false;
-		for (int i = 0; i < LEGACY_TOGGLE_KEYS.length; i++)
-		{
-			String value = configManager.getConfiguration(GreenLogReorderConfig.GROUP, LEGACY_TOGGLE_KEYS[i]);
-			if (value == null)
-			{
-				// Never stored (an older install predating this toggle) — it defaulted to on.
-				migrated.add(LEGACY_TOGGLE_SURFACES[i]);
-				continue;
-			}
-			legacy = true;
-			if (Boolean.parseBoolean(value))
-			{
-				migrated.add(LEGACY_TOGGLE_SURFACES[i]);
-			}
-		}
-		if (!legacy)
+		String stored = configManager.getConfiguration(GreenLogReorderConfig.GROUP, SURFACES_KEY);
+		if (stored == null)
 		{
 			return;
 		}
 
-		configManager.setConfiguration(GreenLogReorderConfig.GROUP, "surfaces", migrated);
-		for (String key : LEGACY_TOGGLE_KEYS)
+		// e.g. ["ITEMS","CA_BOSSES"] -> the set {ITEMS, CA_BOSSES}. Names are upper case with
+		// underscores, so everything else is a separator.
+		Set<String> selected = new HashSet<>(Arrays.asList(stored.replaceAll("[^A-Z_]+", " ").trim().split(" ")));
+		for (int i = 0; i < TOGGLE_KEYS.length; i++)
 		{
-			configManager.unsetConfiguration(GreenLogReorderConfig.GROUP, key);
+			configManager.setConfiguration(GreenLogReorderConfig.GROUP, TOGGLE_KEYS[i], selected.contains(SURFACE_NAMES[i]));
 		}
-		log.debug("Migrated the old per-list toggles to {}", migrated);
+		configManager.unsetConfiguration(GreenLogReorderConfig.GROUP, SURFACES_KEY);
+		log.debug("Migrated the v1.1.0 multi-select {} back to the per-list checkboxes", selected);
 	}
 
 	@Override
@@ -315,11 +307,11 @@ public class GreenLogReorderPlugin extends Plugin
 		{
 			return;
 		}
-		if (enabled(GreenLogReorderConfig.Surface.ITEMS))
+		if (config.reorderItems())
 		{
 			layout(ITEMS_CONTENTS_CHILD, ITEM_ROW, ITEM_PENDING, false);
 		}
-		if (enabled(GreenLogReorderConfig.Surface.CATEGORIES))
+		if (config.reorderPages())
 		{
 			reorderPages();
 		}
@@ -327,17 +319,10 @@ public class GreenLogReorderPlugin extends Plugin
 		{
 			clearPageState();
 		}
-		if (enabled(GreenLogReorderConfig.Surface.CA_BOSSES))
+		if (config.reorderCombatAchievements())
 		{
 			layoutCaBosses(false);
 		}
-	}
-
-	/** Whether the given list is selected for reordering. Treats an unreadable setting as "off". */
-	private boolean enabled(GreenLogReorderConfig.Surface surface)
-	{
-		Set<GreenLogReorderConfig.Surface> surfaces = config.surfaces();
-		return surfaces != null && surfaces.contains(surface);
 	}
 
 	private void restoreNaturalOrder()

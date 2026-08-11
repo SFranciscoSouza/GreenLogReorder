@@ -20,19 +20,18 @@ bottom, and within each group the game's own order is preserved.
 
 ## Configuration
 
-A single **Lists to reorder** multi-select, with all three entries selected by default. Ctrl-click
-to toggle one:
+One checkbox per list, all on by default:
 
-| Entry | Effect when selected |
-|-------|----------------------|
-| Collection log items | Pending items first, obtained items at the bottom of each page. |
-| Collection log categories | Pending pages first, completed (green) pages at the bottom of each tab. |
-| Combat achievement bosses | Bosses with tasks left first, completed (green) bosses at the bottom. |
+| Setting | Default | Description |
+|---------|---------|-------------|
+| Reorder items | on | Pending items first, obtained items at the bottom of each page. |
+| Reorder categories | on | Pending pages first, completed (green) pages at the bottom of each tab. |
+| Reorder combat achievement bosses | on | Bosses with tasks left first, completed (green) bosses at the bottom. |
 
-Deselecting an entry (or disabling the plugin) restores the game's natural order for that list.
+Turning a setting off (or disabling the plugin) restores the game's natural order for that list.
 
-If you're upgrading from a version with three separate on/off toggles, your settings carry over
-automatically the first time the plugin starts.
+> v1.1.0 briefly replaced these checkboxes with a single multi-select list. v1.1.1 puts them back
+> and carries your selection over, so nothing you had switched off comes back on.
 
 ## How it works
 
