@@ -2,8 +2,11 @@ package com.greenlogreorder;
 
 import com.google.inject.Provides;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Comparator;
+import java.util.EnumSet;
 import java.util.List;
+import java.util.Set;
 import java.util.function.Predicate;
 import javax.inject.Inject;
 import lombok.extern.slf4j.Slf4j;
@@ -22,21 +25,23 @@ import net.runelite.client.plugins.PluginDescriptor;
 import net.runelite.client.util.Text;
 
 /**
- * Reorders the in-game Collection Log so the things you still need float to the top, while every
- * record stays visible (nothing is hidden):
+ * Reorders the in-game Collection Log and the Combat Achievements boss list so the things you still
+ * need float to the top, while every record stays visible (nothing is hidden):
  * <ul>
- *   <li><b>Items</b> — on each page, un-obtained (faded) items are kept first and obtained items
- *       are moved to the bottom of the grid.</li>
- *   <li><b>Categories</b> — in each tab's left-side list, pages with pending items are kept first
- *       and fully-completed ("green") pages are moved to the bottom.</li>
+ *   <li><b>Items</b> — on each collection log page, un-obtained (faded) items are kept first and
+ *       obtained items are moved to the bottom of the grid.</li>
+ *   <li><b>Categories</b> — in each collection log tab's left-side list, pages with pending items
+ *       are kept first and fully-completed ("green") pages are moved to the bottom.</li>
+ *   <li><b>Combat achievement bosses</b> — in the boss selection grid, bosses that still have tasks
+ *       left are kept first and fully-completed ("green") bosses are moved to the bottom.</li>
  * </ul>
  *
  * <p>The game itself already encodes completion in the widgets — obtained items render at full
  * opacity ({@code opacity == 0}) while un-obtained ones are faded, and a fully-completed category
- * name is drawn in the game's "completed" green ({@link #COMPLETED_PAGE_COLOR}). We read that
- * visual state directly, so no collection-log syncing is needed.
+ * or boss name is drawn in the game's "completed" green ({@link #COMPLETED_PAGE_COLOR}). We read
+ * that visual state directly, so no collection-log syncing or task data is needed.
  *
- * <h3>Two different techniques, because the two halves work differently</h3>
+ * <h3>Three different techniques, because the three surfaces work differently</h3>
  * <b>Items</b> are plain icons with no navigation, so we physically reorder them: each pass drops
  * the icons back into the cells they already occupy ({@code setOriginalX/Y} + {@code revalidate}),
  * in the desired order. Extent is preserved, so scroll geometry is untouched.
@@ -49,17 +54,24 @@ import net.runelite.client.util.Text;
  * there, and the click is <b>remapped</b> in {@link #onMenuOptionClicked} so it opens the page the
  * label represents.
  *
- * <p>The draw script ({@value #COLLECTION_LOG_DRAW_LIST_SCRIPT}) rebuilds the children to their
- * natural order on every open / page switch / tab switch / scroll, so we re-apply on every fire,
- * <b>synchronously</b> in the {@link ScriptPostFired} handler (which already runs on the client
- * thread). We do NOT call {@code client.runScript(...)} here — running a cs2 script from inside a
- * script event throws "scripts are not reentrant".
+ * <p><b>Combat achievement bosses</b> get a third technique: we <b>move whole cells</b>. A boss cell
+ * is stacked out of nine layers with differing child counts, so each part is matched to its cell by
+ * position and translated to the destination cell (see {@link #layoutCaBosses}). No relabelling and
+ * no click remap are needed here — the draw proc bakes each boss's own index into that cell's onOp
+ * args, so a moved cell still opens its own boss.
+ *
+ * <p>The draw scripts ({@value #COLLECTION_LOG_DRAW_LIST_SCRIPT} and
+ * {@value #CA_BOSSES_DRAW_LIST_SCRIPT}) rebuild the children to their natural order on every open /
+ * page switch / tab switch / search, so we re-apply on every fire, <b>synchronously</b> in the
+ * {@link ScriptPostFired} handler (which already runs on the client thread). We do NOT call
+ * {@code client.runScript(...)} here — running a cs2 script from inside a script event throws
+ * "scripts are not reentrant".
  */
 @Slf4j
 @PluginDescriptor(
 	name = "Green Log Reorder",
-	description = "Reorders the collection log so un-obtained items and uncompleted pages come first; completed (green) ones drop to the bottom",
-	tags = {"collection", "log", "clog", "reorder", "sort", "pending", "obtained"}
+	description = "Reorders the collection log and the combat achievements boss list so uncompleted entries come first; completed (green) ones drop to the bottom",
+	tags = {"collection", "log", "clog", "combat", "achievements", "ca", "tasks", "reorder", "sort", "pending", "obtained"}
 )
 public class GreenLogReorderPlugin extends Plugin
 {
@@ -83,7 +95,8 @@ public class GreenLogReorderPlugin extends Plugin
 		35, // OTHER_TEXT
 	};
 
-	// The game's "page fully completed" green used on category names (0x0DC10D).
+	// The game's "fully completed" green, used on collection log category names and on combat
+	// achievement boss names (0x0DC10D).
 	private static final int COMPLETED_PAGE_COLOR = 901389;
 
 	// The left-click op on a category entry (cc_setop(1, "Check")).
@@ -92,6 +105,52 @@ public class GreenLogReorderPlugin extends Plugin
 	// Item rows have an item id; un-obtained items are faded (opacity != 0), obtained ones opaque (0).
 	private static final Predicate<Widget> ITEM_ROW = w -> w.getItemId() > 0;
 	private static final Predicate<Widget> ITEM_PENDING = w -> w.getOpacity() != 0;
+
+	// The cs2 proc that draws the Combat Achievements boss grid ([proc,ca_bosses_draw_list]). Fires
+	// when the boss list opens and on every search/refresh, rebuilding it in its natural order.
+	private static final int CA_BOSSES_DRAW_LIST_SCRIPT = 4800;
+
+	// Combat Achievements boss-select interface group (InterfaceID.CA_BOSSES).
+	private static final int CA_BOSSES_GROUP = 716;
+
+	// The scrollable container holding the boss grid (InterfaceID.CaBosses.BOSSES_LIST).
+	private static final int CA_BOSSES_LIST_CHILD = 10;
+
+	// The per-boss name labels (InterfaceID.CaBosses.BOSSES_NAME): exactly one child per drawn boss,
+	// created in natural order, drawn in the completed green when all of that boss's tasks are done.
+	// Used as the grid anchor — the cells its children sit in *are* the grid.
+	private static final int CA_BOSSES_NAME_CHILD = 14;
+
+	// Every layer the draw proc fills with per-boss parts. Most hold one child per boss, but
+	// BOSSES_PROGRESS only gets a bar for bosses that have tasks, so a child's index says nothing
+	// about which boss it belongs to — parts are matched to cells by position instead.
+	// BOSSES_NONE (716:20) is left out: it's the "no results" placeholder, not a per-boss part.
+	private static final int[] CA_BOSSES_CELL_CHILDREN = {
+		11, // BOSSES_BUTTON
+		12, // BOSSES_BUTTON_CLICK
+		13, // BOSSES_BACKGROUND
+		14, // BOSSES_NAME
+		15, // BOSSES_BUTTON_CLICK_PAUSE
+		16, // BOSSES_MONSTER
+		17, // BOSSES_DESCRIPTION
+		18, // BOSSES_ICON
+		19, // BOSSES_PROGRESS
+	};
+
+	// Grid spacing from [proc,ca_bosses_draw_list]: 3 columns of 145x88 cells at x = 5 + col * 150,
+	// y = row * 93. Only a fallback for when a one-row / one-column grid gives nothing to measure.
+	private static final int CA_CELL_COLUMNS = 3;
+	private static final int CA_CELL_PITCH_X = 150;
+	private static final int CA_CELL_PITCH_Y = 93;
+
+	// The per-list booleans this plugin used before the single multi-select, paired with the surface
+	// each one turned on. Read once at start-up to carry an existing setup over (see migrateLegacyToggles).
+	private static final String[] LEGACY_TOGGLE_KEYS = {"reorderItems", "reorderPages", "reorderCombatAchievements"};
+	private static final GreenLogReorderConfig.Surface[] LEGACY_TOGGLE_SURFACES = {
+		GreenLogReorderConfig.Surface.ITEMS,
+		GreenLogReorderConfig.Surface.CATEGORIES,
+		GreenLogReorderConfig.Surface.CA_BOSSES,
+	};
 
 	private static final Comparator<Widget> BY_POSITION =
 		Comparator.comparingInt(Widget::getOriginalY).thenComparingInt(Widget::getOriginalX);
@@ -104,6 +163,9 @@ public class GreenLogReorderPlugin extends Plugin
 
 	@Inject
 	private GreenLogReorderConfig config;
+
+	@Inject
+	private ConfigManager configManager;
 
 	// State for the currently-relabeled category list (active tab), recomputed on each draw.
 	// pagePerm[slot] = the original page index displayed at that slot (used to remap clicks).
@@ -121,11 +183,53 @@ public class GreenLogReorderPlugin extends Plugin
 	@Override
 	protected void startUp()
 	{
+		migrateLegacyToggles();
 		clientThread.invokeLater(() ->
 		{
 			applyReorder();
 			return true;
 		});
+	}
+
+	/**
+	 * Carries a pre-multi-select setup over to {@code surfaces}, so anyone who had switched one of
+	 * the old per-list booleans off doesn't silently get it switched back on.
+	 *
+	 * <p>Triggered by the presence of the legacy keys rather than the absence of the new one:
+	 * RuneLite writes a config item's default into the store as soon as the plugin's config is
+	 * registered, which happens before {@code startUp}, so by now {@code surfaces} is always set.
+	 * The legacy keys are removed once read, which makes this run exactly once.
+	 */
+	private void migrateLegacyToggles()
+	{
+		Set<GreenLogReorderConfig.Surface> migrated = EnumSet.noneOf(GreenLogReorderConfig.Surface.class);
+		boolean legacy = false;
+		for (int i = 0; i < LEGACY_TOGGLE_KEYS.length; i++)
+		{
+			String value = configManager.getConfiguration(GreenLogReorderConfig.GROUP, LEGACY_TOGGLE_KEYS[i]);
+			if (value == null)
+			{
+				// Never stored (an older install predating this toggle) — it defaulted to on.
+				migrated.add(LEGACY_TOGGLE_SURFACES[i]);
+				continue;
+			}
+			legacy = true;
+			if (Boolean.parseBoolean(value))
+			{
+				migrated.add(LEGACY_TOGGLE_SURFACES[i]);
+			}
+		}
+		if (!legacy)
+		{
+			return;
+		}
+
+		configManager.setConfiguration(GreenLogReorderConfig.GROUP, "surfaces", migrated);
+		for (String key : LEGACY_TOGGLE_KEYS)
+		{
+			configManager.unsetConfiguration(GreenLogReorderConfig.GROUP, key);
+		}
+		log.debug("Migrated the old per-list toggles to {}", migrated);
 	}
 
 	@Override
@@ -141,10 +245,13 @@ public class GreenLogReorderPlugin extends Plugin
 	@Subscribe
 	public void onScriptPostFired(ScriptPostFired event)
 	{
-		if (event.getScriptId() == COLLECTION_LOG_DRAW_LIST_SCRIPT)
+		int script = event.getScriptId();
+		if (script == COLLECTION_LOG_DRAW_LIST_SCRIPT || script == CA_BOSSES_DRAW_LIST_SCRIPT)
 		{
 			// Apply synchronously (already on the client thread) so the reordered view is what gets
 			// drawn this frame — deferring would flash the default order for one tick.
+			// Running the whole pass for either script is harmless: each half bails out when its own
+			// interface isn't loaded.
 			applyReorder();
 		}
 	}
@@ -208,11 +315,11 @@ public class GreenLogReorderPlugin extends Plugin
 		{
 			return;
 		}
-		if (config.reorderItems())
+		if (enabled(GreenLogReorderConfig.Surface.ITEMS))
 		{
 			layout(ITEMS_CONTENTS_CHILD, ITEM_ROW, ITEM_PENDING, false);
 		}
-		if (config.reorderPages())
+		if (enabled(GreenLogReorderConfig.Surface.CATEGORIES))
 		{
 			reorderPages();
 		}
@@ -220,6 +327,17 @@ public class GreenLogReorderPlugin extends Plugin
 		{
 			clearPageState();
 		}
+		if (enabled(GreenLogReorderConfig.Surface.CA_BOSSES))
+		{
+			layoutCaBosses(false);
+		}
+	}
+
+	/** Whether the given list is selected for reordering. Treats an unreadable setting as "off". */
+	private boolean enabled(GreenLogReorderConfig.Surface surface)
+	{
+		Set<GreenLogReorderConfig.Surface> surfaces = config.surfaces();
+		return surfaces != null && surfaces.contains(surface);
 	}
 
 	private void restoreNaturalOrder()
@@ -230,6 +348,7 @@ public class GreenLogReorderPlugin extends Plugin
 		}
 		layout(ITEMS_CONTENTS_CHILD, ITEM_ROW, ITEM_PENDING, true);
 		restorePages();
+		layoutCaBosses(true);
 	}
 
 	// --- Categories: relabel the active tab's list in place (pending pages first). ---
@@ -430,6 +549,272 @@ public class GreenLogReorderPlugin extends Plugin
 			w.setOriginalX(slot[0]);
 			w.setOriginalY(slot[1]);
 			w.revalidate();
+		}
+	}
+
+	// --- Combat Achievements: move whole boss cells (bosses with tasks left first). ---
+
+	/**
+	 * Reorders (or restores) the Combat Achievements boss grid so bosses that still have tasks left
+	 * show first and fully-completed ("green") bosses drop to the bottom. Nothing is hidden.
+	 *
+	 * <p>{@link #layout} can't be reused here. It permutes one layer's children among the slots that
+	 * same layer occupies, which needs one child per slot; a boss cell is stacked out of nine layers
+	 * and one of them ({@code BOSSES_PROGRESS} 716:19) only gets a bar for bosses that have tasks, so
+	 * its children aren't 1:1 with the boss. Instead we move <b>whole cells</b>: each part is matched
+	 * to a cell by its own position and translated by the distance between that cell and its
+	 * destination, which works for any number of parts per cell.
+	 *
+	 * <p>Matching by position is exact because every part of a cell is drawn inside that cell
+	 * (145x88) while cells are pitched further apart than that (150x93) — so relative to the grid
+	 * origin (the smallest position anything is drawn at, since row 0 and column 0 are always
+	 * occupied) a part's column is {@code floorDiv(x - baseX, pitchX)} whichever layer it came from.
+	 *
+	 * <p>Everything is re-derived from the widgets' current positions on every pass, so re-applying
+	 * to an already-reordered grid is a no-op, and restoring needs no snapshot: however far we moved
+	 * them, {@code getDynamicChildren()} still hands the labels back in creation (natural) order, so
+	 * restoring is this same walk with the natural order as its target.
+	 *
+	 * <p>Clicks need no remapping here (unlike the collection log's categories): the draw proc bakes
+	 * each boss's own index into that cell's onOp args, so a moved cell still opens its own boss.
+	 * The reordering is a permutation of the cells the grid already occupies, so its extent — and
+	 * with it the scroll geometry — never changes.
+	 */
+	private void layoutCaBosses(boolean restore)
+	{
+		Widget list = client.getWidget(CA_BOSSES_GROUP, CA_BOSSES_LIST_CHILD);
+		if (list == null || list.isHidden())
+		{
+			return;
+		}
+		Widget nameLayer = client.getWidget(CA_BOSSES_GROUP, CA_BOSSES_NAME_CHILD);
+		Widget[] labels = nameLayer == null ? null : nameLayer.getDynamicChildren();
+		if (labels == null || labels.length < 2)
+		{
+			return;
+		}
+		for (Widget label : labels)
+		{
+			if (label == null)
+			{
+				// A gap in the anchor layer would lose the cell -> boss mapping; leave the grid alone.
+				return;
+			}
+		}
+		int n = labels.length;
+
+		// Every layer holding per-boss parts, plus the grid origin: the top-left of cell 0, which is
+		// the smallest position anything is drawn at.
+		List<Widget[]> layers = new ArrayList<>(CA_BOSSES_CELL_CHILDREN.length);
+		int baseX = Integer.MAX_VALUE;
+		int baseY = Integer.MAX_VALUE;
+		for (int child : CA_BOSSES_CELL_CHILDREN)
+		{
+			Widget layer = client.getWidget(CA_BOSSES_GROUP, child);
+			Widget[] parts = layer == null ? null : layer.getDynamicChildren();
+			if (parts == null || parts.length == 0)
+			{
+				continue;
+			}
+			layers.add(parts);
+			for (Widget part : parts)
+			{
+				if (part != null)
+				{
+					baseX = Math.min(baseX, part.getOriginalX());
+					baseY = Math.min(baseY, part.getOriginalY());
+				}
+			}
+		}
+		if (layers.isEmpty())
+		{
+			return;
+		}
+
+		// The cells in reading order, and which of the game's labels currently sits in each. Their
+		// positions are snapshotted here, before anything moves, because they're what the
+		// translation vectors are measured from.
+		Integer[] cellOwner = new Integer[n];
+		for (int boss = 0; boss < n; boss++)
+		{
+			cellOwner[boss] = boss;
+		}
+		Arrays.sort(cellOwner, (a, b) -> BY_POSITION.compare(labels[a], labels[b]));
+
+		int[] cellIn = new int[n];
+		int[] cellX = new int[n];
+		int[] cellY = new int[n];
+		for (int cell = 0; cell < n; cell++)
+		{
+			int boss = cellOwner[cell];
+			cellIn[boss] = cell;
+			cellX[cell] = labels[boss].getOriginalX();
+			cellY[cell] = labels[boss].getOriginalY();
+		}
+
+		// Grid spacing read off the labels rather than hardcoded, so an in-game layout tweak doesn't
+		// need a plugin change; the column count comes from how far right the labels actually reach.
+		int pitchX = pitch(labels, true, CA_CELL_PITCH_X);
+		int pitchY = pitch(labels, false, CA_CELL_PITCH_Y);
+		int columns = 1;
+		for (int cell = 0; cell < n; cell++)
+		{
+			columns = Math.max(columns, Math.floorDiv(cellX[cell] - baseX, pitchX) + 1);
+		}
+		int[] grid = {baseX, baseY, pitchX, pitchY, columns};
+
+		// Sanity check before touching anything: running the labels' own positions back through the
+		// arithmetic has to reproduce the reading order exactly, or the grid isn't what we think.
+		for (int cell = 0; cell < n; cell++)
+		{
+			if (cellIndex(grid, cellX[cell], cellY[cell]) != cell)
+			{
+				log.debug("CA boss list isn't a {}-column {}x{} grid; leaving it alone", columns, pitchX, pitchY);
+				return;
+			}
+		}
+
+		// Where each boss belongs: bosses with tasks left first, completed (green) ones after, both
+		// groups in the game's natural order. Restoring wants that natural order itself. Completion
+		// is read by creation index, which moving parts around never touches — that's what makes
+		// re-applying to an already-reordered grid come out as a no-op.
+		int[] target = new int[n];
+		int next = 0;
+		for (int boss = 0; boss < n; boss++)
+		{
+			if (restore || labels[boss].getTextColor() != COMPLETED_PAGE_COLOR)
+			{
+				target[next++] = boss;
+			}
+		}
+		if (!restore)
+		{
+			for (int boss = 0; boss < n; boss++)
+			{
+				if (labels[boss].getTextColor() == COMPLETED_PAGE_COLOR)
+				{
+					target[next++] = boss;
+				}
+			}
+		}
+
+		int[] moveTo = new int[n];
+		boolean moves = false;
+		for (int cell = 0; cell < n; cell++)
+		{
+			int from = cellIn[target[cell]];
+			moveTo[from] = cell;
+			moves |= from != cell;
+		}
+		if (!moves)
+		{
+			return;
+		}
+
+		// Plan every part's new position first: if one of them doesn't land in a cell we leave the
+		// whole grid untouched rather than scattering half of it.
+		List<Widget> moving = new ArrayList<>();
+		List<int[]> positions = new ArrayList<>();
+		for (Widget[] parts : layers)
+		{
+			for (Widget part : parts)
+			{
+				if (part == null)
+				{
+					continue;
+				}
+				int from = cellIndex(grid, part.getOriginalX(), part.getOriginalY());
+				if (from < 0 || from >= n)
+				{
+					log.debug("CA boss part at {},{} isn't in a cell; leaving the grid alone",
+						part.getOriginalX(), part.getOriginalY());
+					return;
+				}
+				int to = moveTo[from];
+				if (to == from)
+				{
+					continue;
+				}
+				moving.add(part);
+				positions.add(new int[]{
+					part.getOriginalX() + cellX[to] - cellX[from],
+					part.getOriginalY() + cellY[to] - cellY[from],
+				});
+			}
+		}
+
+		for (int i = 0; i < moving.size(); i++)
+		{
+			Widget part = moving.get(i);
+			int[] pos = positions.get(i);
+			part.setOriginalX(pos[0]);
+			part.setOriginalY(pos[1]);
+			revalidateDeep(part);
+		}
+	}
+
+	/**
+	 * The reading-order index of the grid cell a part drawn at {@code x,y} belongs to, or -1 if it
+	 * isn't in one. {@code grid} is {@code {baseX, baseY, pitchX, pitchY, columns}}. Parts are
+	 * matched to cells by position because a cell is stacked out of several layers with differing
+	 * child counts, so a part's own index says nothing about which boss it's drawn for.
+	 */
+	private static int cellIndex(int[] grid, int x, int y)
+	{
+		int column = Math.floorDiv(x - grid[0], grid[2]);
+		int row = Math.floorDiv(y - grid[1], grid[3]);
+		if (column < 0 || column >= grid[4] || row < 0)
+		{
+			return -1;
+		}
+		return row * grid[4] + column;
+	}
+
+	/**
+	 * The distance between neighbouring cells, measured as the smallest gap between any two anchors.
+	 * Falls back to the draw proc's own spacing when the grid is a single column/row and there's no
+	 * gap to measure — in which case nothing moves along that axis anyway.
+	 */
+	private static int pitch(Widget[] anchors, boolean horizontal, int fallback)
+	{
+		int best = 0;
+		for (Widget a : anchors)
+		{
+			for (Widget b : anchors)
+			{
+				int gap = horizontal
+					? a.getOriginalX() - b.getOriginalX()
+					: a.getOriginalY() - b.getOriginalY();
+				if (gap > 0 && (best == 0 || gap < best))
+				{
+					best = gap;
+				}
+			}
+		}
+		return best > 0 ? best : fallback;
+	}
+
+	/** Recomputes a moved part's geometry, and anything nested in it (e.g. a progress bar's segments). */
+	private static void revalidateDeep(Widget part)
+	{
+		part.revalidate();
+		revalidateDeep(part.getDynamicChildren());
+		revalidateDeep(part.getStaticChildren());
+		revalidateDeep(part.getNestedChildren());
+	}
+
+	private static void revalidateDeep(Widget[] children)
+	{
+		if (children == null)
+		{
+			return;
+		}
+		for (Widget child : children)
+		{
+			if (child != null)
+			{
+				revalidateDeep(child);
+			}
 		}
 	}
 }

@@ -1,5 +1,7 @@
 package com.greenlogreorder;
 
+import java.util.EnumSet;
+import java.util.Set;
 import net.runelite.client.config.Config;
 import net.runelite.client.config.ConfigGroup;
 import net.runelite.client.config.ConfigItem;
@@ -9,25 +11,43 @@ public interface GreenLogReorderConfig extends Config
 {
 	String GROUP = "greenlogreorder";
 
-	@ConfigItem(
-		keyName = "reorderItems",
-		name = "Reorder items",
-		description = "On each collection log page, move obtained items to the bottom so the un-obtained (pending) ones show first. Nothing is hidden.",
-		position = 1
-	)
-	default boolean reorderItems()
+	/**
+	 * The lists this plugin can reorder. A {@code Set} of these renders in the config panel as a
+	 * multi-select list (RuneLite's {@code ConfigPanel} maps {@code Set<Enum>} to a {@code JList} in
+	 * multiple-selection mode), so each one can be picked or dropped independently.
+	 *
+	 * <p>Labels come from {@link #toString()} — RuneLite's {@code Text.titleCase} uses a custom
+	 * {@code toString} when the enum provides one, and would otherwise show "Ca bosses". The stored
+	 * value is the constant's {@code name()}, so relabelling here never invalidates saved settings.
+	 */
+	enum Surface
 	{
-		return true;
+		ITEMS("Collection log items"),
+		CATEGORIES("Collection log categories"),
+		CA_BOSSES("Combat achievement bosses");
+
+		private final String label;
+
+		Surface(String label)
+		{
+			this.label = label;
+		}
+
+		@Override
+		public String toString()
+		{
+			return label;
+		}
 	}
 
 	@ConfigItem(
-		keyName = "reorderPages",
-		name = "Reorder categories",
-		description = "In each tab's category list, move completed (green) entries to the bottom so categories with pending items show first. Nothing is hidden.",
-		position = 2
+		keyName = "surfaces",
+		name = "Lists to reorder",
+		description = "Which lists to reorder so uncompleted entries come first and completed (green) ones drop to the bottom. Ctrl-click to toggle one; anything left unselected keeps the game's natural order. Nothing is ever hidden.",
+		position = 1
 	)
-	default boolean reorderPages()
+	default Set<Surface> surfaces()
 	{
-		return true;
+		return EnumSet.allOf(Surface.class);
 	}
 }
