@@ -69,7 +69,7 @@ import net.runelite.client.util.Text;
  */
 @Slf4j
 @PluginDescriptor(
-	name = "Green Log Reorder",
+	name = "Green Reorder",
 	description = "Reorders the collection log and the combat achievements boss list so uncompleted entries come first; completed (green) ones drop to the bottom",
 	tags = {"collection", "log", "clog", "combat", "achievements", "ca", "tasks", "reorder", "sort", "pending", "obtained"}
 )

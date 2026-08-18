@@ -1,4 +1,4 @@
-# Green Log Reorder
+# Green Reorder
 
 A RuneLite plugin that reorders the in-game **Collection Log** and **Combat Achievements** boss list
 so the things you still need float to the top — while keeping every record visible (nothing is
