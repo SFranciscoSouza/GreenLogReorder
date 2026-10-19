@@ -13,6 +13,8 @@ import lombok.extern.slf4j.Slf4j;
 import net.runelite.api.Client;
 import net.runelite.api.GameState;
 import net.runelite.api.MenuAction;
+import net.runelite.api.MenuEntry;
+import net.runelite.api.events.MenuEntryAdded;
 import net.runelite.api.events.MenuOptionClicked;
 import net.runelite.api.events.ScriptPostFired;
 import net.runelite.api.widgets.Widget;
@@ -51,8 +53,9 @@ import net.runelite.client.util.Text;
  * <i>child index</i> (= the page's original order), not by the label or screen position. Moving the
  * label layer (621:12) would desync the labels from where clicks route. So instead we
  * <b>relabel in place</b>: each slot's text+color is overwritten to display the page we want shown
- * there, and the click is <b>remapped</b> in {@link #onMenuOptionClicked} so it opens the page the
- * label represents.
+ * there, the menu / hover text is <b>renamed</b> in {@link #onMenuEntryAdded} to match the label,
+ * and the click is <b>remapped</b> in {@link #onMenuOptionClicked} so it opens the page the label
+ * represents.
  *
  * <p><b>Combat achievement bosses</b> get a third technique: we <b>move whole cells</b>. A boss cell
  * is stacked out of nine layers with differing child counts, so each part is matched to its cell by
@@ -264,6 +267,36 @@ public class GreenLogReorderPlugin extends Plugin
 	}
 
 	/**
+	 * Renames the menu entry (and with it the hover / mouse-over text) of a relabeled category entry
+	 * to the page its label represents. The game builds the entry's target from the hit-target's own
+	 * name, which still belongs to the page originally drawn at that slot.
+	 */
+	@Subscribe
+	public void onMenuEntryAdded(MenuEntryAdded event)
+	{
+		int[] perm = pagePerm;
+		String[] names = pageNaturalText;
+		if (perm == null || names == null)
+		{
+			return;
+		}
+		MenuEntry entry = event.getMenuEntry();
+		int slot = categorySlot(perm, entry.getType(), entry.getParam1(), entry.getOption(), entry.getParam0());
+		if (slot < 0 || perm[slot] == slot || slot >= names.length || names[slot] == null || names[perm[slot]] == null)
+		{
+			return;
+		}
+		// Swap the name inside the target so whatever colour tags the game wrapped it in are kept.
+		String natural = Text.removeTags(names[slot]);
+		String shown = Text.removeTags(names[perm[slot]]);
+		String target = entry.getTarget();
+		if (target != null && !natural.isEmpty() && target.contains(natural))
+		{
+			entry.setTarget(target.replace(natural, shown));
+		}
+	}
+
+	/**
 	 * Remaps a click on a (visually relabeled) category entry to the page its label represents.
 	 * The click routes by child index ({@code param0}); we rewrite it to the original index of the
 	 * page currently shown at that slot, then let the normal action proceed.
@@ -276,21 +309,8 @@ public class GreenLogReorderPlugin extends Plugin
 		{
 			return;
 		}
-		MenuAction action = event.getMenuAction();
-		if (action != MenuAction.CC_OP && action != MenuAction.CC_OP_LOW_PRIORITY)
-		{
-			return;
-		}
-		if ((event.getParam1() >>> 16) != COLLECTION_LOG_GROUP)
-		{
-			return;
-		}
-		if (!CATEGORY_OP.equalsIgnoreCase(Text.removeTags(event.getMenuOption())))
-		{
-			return;
-		}
-		int slot = event.getParam0();
-		if (slot < 0 || slot >= perm.length)
+		int slot = categorySlot(perm, event.getMenuAction(), event.getParam1(), event.getMenuOption(), event.getParam0());
+		if (slot < 0)
 		{
 			return;
 		}
@@ -299,6 +319,24 @@ public class GreenLogReorderPlugin extends Plugin
 		{
 			event.getMenuEntry().setParam0(target);
 		}
+	}
+
+	/** The relabeled category slot a menu entry belongs to, or -1 if it isn't a category "Check". */
+	private static int categorySlot(int[] perm, MenuAction action, int param1, String option, int param0)
+	{
+		if (action != MenuAction.CC_OP && action != MenuAction.CC_OP_LOW_PRIORITY)
+		{
+			return -1;
+		}
+		if ((param1 >>> 16) != COLLECTION_LOG_GROUP)
+		{
+			return -1;
+		}
+		if (option == null || !CATEGORY_OP.equalsIgnoreCase(Text.removeTags(option)))
+		{
+			return -1;
+		}
+		return param0 >= 0 && param0 < perm.length ? param0 : -1;
 	}
 
 	private void applyReorder()
