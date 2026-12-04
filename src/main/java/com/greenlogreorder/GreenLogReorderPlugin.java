@@ -55,7 +55,9 @@ import net.runelite.client.util.Text;
  * <b>relabel in place</b>: each slot's text+color is overwritten to display the page we want shown
  * there, the menu / hover text is <b>renamed</b> in {@link #onMenuEntryAdded} to match the label,
  * and the click is <b>remapped</b> in {@link #onMenuOptionClicked} so it opens the page the label
- * represents.
+ * represents. Only category rows are remapped: item icons share the same "Check" op and child-index
+ * routing, so {@link #categorySlot} filters them out (otherwise an item click would report a
+ * different item).
  *
  * <p><b>Combat achievement bosses</b> get a third technique: we <b>move whole cells</b>. A boss cell
  * is stacked out of nine layers with differing child counts, so each part is matched to its cell by
@@ -281,15 +283,15 @@ public class GreenLogReorderPlugin extends Plugin
 			return;
 		}
 		MenuEntry entry = event.getMenuEntry();
-		int slot = categorySlot(perm, entry.getType(), entry.getParam1(), entry.getOption(), entry.getParam0());
-		if (slot < 0 || perm[slot] == slot || slot >= names.length || names[slot] == null || names[perm[slot]] == null)
+		String target = entry.getTarget();
+		int slot = categorySlot(perm, names, entry.getType(), entry.getParam1(), entry.getOption(), entry.getParam0(), target);
+		if (slot < 0 || perm[slot] == slot)
 		{
 			return;
 		}
 		// Swap the name inside the target so whatever colour tags the game wrapped it in are kept.
 		String natural = Text.removeTags(names[slot]);
 		String shown = Text.removeTags(names[perm[slot]]);
-		String target = entry.getTarget();
 		if (target != null && !natural.isEmpty() && target.contains(natural))
 		{
 			entry.setTarget(target.replace(natural, shown));
@@ -305,11 +307,13 @@ public class GreenLogReorderPlugin extends Plugin
 	public void onMenuOptionClicked(MenuOptionClicked event)
 	{
 		int[] perm = pagePerm;
-		if (perm == null)
+		String[] names = pageNaturalText;
+		if (perm == null || names == null)
 		{
 			return;
 		}
-		int slot = categorySlot(perm, event.getMenuAction(), event.getParam1(), event.getMenuOption(), event.getParam0());
+		int slot = categorySlot(perm, names, event.getMenuAction(), event.getParam1(), event.getMenuOption(),
+			event.getParam0(), event.getMenuTarget());
 		if (slot < 0)
 		{
 			return;
@@ -321,14 +325,23 @@ public class GreenLogReorderPlugin extends Plugin
 		}
 	}
 
-	/** The relabeled category slot a menu entry belongs to, or -1 if it isn't a category "Check". */
-	private static int categorySlot(int[] perm, MenuAction action, int param1, String option, int param0)
+	/**
+	 * The relabeled category slot a menu entry belongs to, or -1 if it isn't a category "Check".
+	 *
+	 * <p>Item icons in the page's item grid also carry a "Check" op in the same interface, with
+	 * {@code param0} = the item's child index, so op + group + index alone would also match item
+	 * clicks and remap them onto a different item. Two guards keep the remap on category rows only:
+	 * the item grid is rejected outright, and the entry's target must be the page name drawn at that
+	 * slot (or, once {@link #onMenuEntryAdded} renamed it, the name we display there).
+	 */
+	private static int categorySlot(int[] perm, String[] names, MenuAction action, int param1, String option,
+		int param0, String target)
 	{
 		if (action != MenuAction.CC_OP && action != MenuAction.CC_OP_LOW_PRIORITY)
 		{
 			return -1;
 		}
-		if ((param1 >>> 16) != COLLECTION_LOG_GROUP)
+		if ((param1 >>> 16) != COLLECTION_LOG_GROUP || (param1 & 0xFFFF) == ITEMS_CONTENTS_CHILD)
 		{
 			return -1;
 		}
@@ -336,7 +349,22 @@ public class GreenLogReorderPlugin extends Plugin
 		{
 			return -1;
 		}
-		return param0 >= 0 && param0 < perm.length ? param0 : -1;
+		if (param0 < 0 || param0 >= perm.length || param0 >= names.length || perm[param0] >= names.length)
+		{
+			return -1;
+		}
+		String natural = names[param0];
+		String shown = names[perm[param0]];
+		if (target == null || natural == null || shown == null)
+		{
+			return -1;
+		}
+		String clicked = Text.removeTags(target);
+		String naturalName = Text.removeTags(natural).trim();
+		String shownName = Text.removeTags(shown).trim();
+		boolean isCategory = (!naturalName.isEmpty() && clicked.contains(naturalName))
+			|| (!shownName.isEmpty() && clicked.contains(shownName));
+		return isCategory ? param0 : -1;
 	}
 
 	private void applyReorder()
